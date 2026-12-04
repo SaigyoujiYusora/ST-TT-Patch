@@ -627,6 +627,7 @@ async function hydratePendingSwipeIfNeeded(mesId) {
 
     const prevMes = msg.mes;
     const et = c.eventTypes;
+    const curChatId = chatIdNow();
     try {
         // 补发原生新滑动的 MESSAGE_RECEIVED，让 MVU（<StatusPlaceHolderImpl/> / <UpdateVariable>）、
         // JS-Slash-Runner、st-chatu8 等后处理脚本完整作用于这一页
@@ -644,6 +645,22 @@ async function hydratePendingSwipeIfNeeded(mesId) {
             await c.eventSource.emit(et.CHARACTER_MESSAGE_RENDERED, mesId);
         }
         await c.saveChat?.();
+        // 补发 GENERATION_ENDED：让智绘姬（st-chatu8）打开自动点击生图窗口 / 自动 LLM 生图，
+        // 以及触发依赖 GENERATION_ENDED 的后处理与防乱跳护栏。
+        // 延后 80ms 确保所有 MESSAGE_SWIPED 监听（如 st-chatu8 的 deactivateAutoClickWindow）均已执行完毕。
+        if (et?.GENERATION_ENDED && c.eventSource?.emit) {
+            setTimeout(() => {
+                try {
+                    const nowCtx = ctx();
+                    if (chatIdNow() !== curChatId) return;
+                    if (nowCtx.chat?.[mesId] !== msg || msg.swipe_id !== swipeId) return;
+                    if (isMainBusy()) return;
+                    nowCtx.eventSource?.emit?.(et.GENERATION_ENDED, nowCtx.chat.length);
+                } catch (e) {
+                    console.warn(LOG, 'delayed GENERATION_ENDED emit failed:', e);
+                }
+            }, 80);
+        }
     } catch (e) {
         console.warn(LOG, 'hydratePendingSwipeIfNeeded failed:', e);
     }
