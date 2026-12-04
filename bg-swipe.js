@@ -193,12 +193,21 @@ async function requestReply(api, generateData, signal, onProgress) {
                     const now = performance.now();
                     if (now - lastUiAt >= 500) {
                         lastUiAt = now;
-                        const len = (chunk?.text?.length || 0) + (chunk?.state?.reasoning?.length || 0);
+                        const toolLen = Array.isArray(chunk?.toolCalls)
+                            ? chunk.toolCalls.reduce((s, tc) => s + (tc?.function?.arguments?.length || 0), 0)
+                            : 0;
+                        const len = (chunk?.text?.length || 0) + (chunk?.state?.reasoning?.length || 0) + toolLen;
                         onProgress(len);
                     }
                 }
             }
-            return { text: last?.text ?? '', reasoning: last?.state?.reasoning ?? '', data: null };
+            return {
+                text: last?.text ?? '',
+                reasoning: last?.state?.reasoning ?? '',
+                toolCalls: Array.isArray(last?.toolCalls) ? last.toolCalls : [],
+                state: last?.state ?? null,
+                data: null,
+            };
         }
         return { data };
     }
@@ -219,6 +228,68 @@ async function requestReply(api, generateData, signal, onProgress) {
     return { data: await res.json() };
 }
 
+function extractTextFromToolCalls(toolCalls) {
+    if (!Array.isArray(toolCalls) || !toolCalls.length) return '';
+
+    // 1. 若安装了 SPreset 预设输出预处理器，优先交给它按预设规则还原（保持与正常生成 100% 一致）
+    if (typeof globalThis.preprocessSPresetNonStreamingMessage === 'function') {
+        try {
+            const synthetic = {
+                choices: [{
+                    index: 0,
+                    message: { role: 'assistant', content: '', tool_calls: toolCalls },
+                    finish_reason: 'tool_calls',
+                }],
+            };
+            const processed = globalThis.preprocessSPresetNonStreamingMessage(synthetic);
+            const spText = processed?.choices?.[0]?.message?.content;
+            if (typeof spText === 'string' && spText.trim()) {
+                return spText;
+            }
+        } catch (e) {
+            console.warn(LOG, 'preprocessSPresetNonStreamingMessage fallback:', e);
+        }
+    }
+
+    // 2. 通用兜底：解析工具调用参数 JSON，按常见字段组合还原正文
+    const parts = [];
+    for (const tc of toolCalls) {
+        const rawArgs = tc?.function?.arguments ?? tc?.arguments;
+        if (typeof rawArgs !== 'string' || !rawArgs.trim()) continue;
+        try {
+            const obj = JSON.parse(rawArgs);
+            if (typeof obj === 'string') {
+                if (obj.trim()) parts.push(obj);
+                continue;
+            }
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                const segs = [];
+                for (const [k, v] of Object.entries(obj)) {
+                    if (typeof v !== 'string' || !v.trim()) continue;
+                    // 若键名类似 think_nya / thinking，且值本身未带闭合标签，自动包上对应标签
+                    if (/^think/i.test(k) && !v.trim().startsWith(`<${k}`)) {
+                        segs.push(`<${k}>\n${v.trim()}\n</${k}>`);
+                    } else {
+                        segs.push(v);
+                    }
+                }
+                if (segs.length) parts.push(segs.join('\n\n'));
+            }
+        } catch {
+            // 若参数不是完整 JSON（如流式末尾偶发截断），尝试提取常见主字段
+            const m = rawArgs.match(/"(?:game_content|content|reply|text|response)"\s*:\s*"([\s\S]+)"/);
+            if (m) {
+                try {
+                    parts.push(JSON.parse(`"${m[1]}"`));
+                } catch {
+                    parts.push(m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"'));
+                }
+            }
+        }
+    }
+    return parts.join('\n\n');
+}
+
 function extractReply(api, result) {
     const c = ctx();
     const pu = c.powerUserSettings;
@@ -228,9 +299,18 @@ function extractReply(api, result) {
         if (data?.error) throw new Error(data?.response || data?.error?.message || '接口返回错误');
         text = c.extractMessageFromData(data, api);
         reasoning = REASON.extractReasoningFromData?.(data, data?.requestContext ?? {}) ?? '';
+        if (!String(text ?? '').trim()) {
+            const nonStreamTools = data?.choices?.[0]?.message?.tool_calls;
+            if (Array.isArray(nonStreamTools) && nonStreamTools.length) {
+                text = extractTextFromToolCalls(nonStreamTools);
+            }
+        }
     } else {
         text = result.text;
         reasoning = result.reasoning;
+        if (!String(text ?? '').trim() && Array.isArray(result.toolCalls) && result.toolCalls.length) {
+            text = extractTextFromToolCalls(result.toolCalls);
+        }
     }
     text = String(text ?? '');
     reasoning = String(reasoning ?? '');
