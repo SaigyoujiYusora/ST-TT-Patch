@@ -1,15 +1,23 @@
 // 消息底部「回到本楼顶部」按钮 (ST-TT-Patch)
 //
 // 仅在移动端（Android / iOS / Mobile UA）加载；桌面端完全不注入样式与监听。
-// 放置于消息底部左右切换箭头之间的居中空白区，点击可平滑回到当前楼层顶部。
+// 仅挂载在聊天中「最后一条 AI 回复」的底部独立一行（正常文档流加高，不遮挡后台滑动提示或翻页箭头），
+// 点击可平滑回到该条 AI 回复顶部。
 
 const LOG = '[ST-TT-Patch][MesTopBtn]';
 const STYLE_ID = 'yusora-mes-top-btn-style';
+const ROW_CLASS = 'yusora-mes-top-row';
 const BTN_CLASS = 'yusora-mes-top-btn';
 
 const CSS = `
-#chat .mes.yusora-has-top-btn {
-    position: relative;
+#chat .mes > .${ROW_CLASS} {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100%;
+    margin: 8px 0 2px;
+    padding: 0;
+    box-sizing: border-box;
 }
 #chat .mes .${BTN_CLASS} {
     display: inline-flex;
@@ -17,11 +25,11 @@ const CSS = `
     justify-content: center;
     gap: 5px;
     height: 28px;
-    padding: 0 12px;
+    padding: 0 14px;
     border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
     background: rgba(30, 32, 40, 0.72);
-    color: rgba(255, 255, 255, 0.82);
+    color: rgba(255, 255, 255, 0.84);
     font-size: 12px;
     line-height: 1;
     cursor: pointer;
@@ -29,21 +37,11 @@ const CSS = `
     -webkit-tap-highlight-color: transparent;
     backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
-    transition: transform 0.12s ease, background-color 0.12s ease, opacity 0.15s ease;
-    z-index: 4;
+    transition: transform 0.12s ease, background-color 0.12s ease;
 }
 #chat .mes .${BTN_CLASS}:active {
     transform: scale(0.95);
     background: rgba(255, 255, 255, 0.18);
-}
-#chat .mes.last_mes .${BTN_CLASS} {
-    position: absolute;
-    left: 50%;
-    bottom: 6px;
-    transform: translateX(-50%);
-}
-#chat .mes.last_mes .${BTN_CLASS}:active {
-    transform: translateX(-50%) scale(0.95);
 }
 #chat .mes .${BTN_CLASS} i {
     font-size: 11px;
@@ -75,11 +73,13 @@ function isActive() {
 }
 
 function injectStyle() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement('style');
-    style.id = STYLE_ID;
+    let style = document.getElementById(STYLE_ID);
+    if (!style) {
+        style = document.createElement('style');
+        style.id = STYLE_ID;
+        document.head.appendChild(style);
+    }
     style.textContent = CSS;
-    document.head.appendChild(style);
 }
 
 function removeStyle() {
@@ -101,45 +101,67 @@ function scrollMessageToTop(mesEl) {
     chatEl.scrollTo({ top: targetTop, behavior: 'smooth' });
 }
 
-function shouldHaveButton(mesEl) {
+function isAiMessage(mesEl) {
     if (!(mesEl instanceof HTMLElement)) return false;
-    if (!mesEl.classList.contains('mes') || !mesEl.classList.contains('last_mes')) return false;
+    if (!mesEl.classList.contains('mes')) return false;
+    if (mesEl.getAttribute('is_user') === 'true') return false;
     if (mesEl.getAttribute('is_system') === 'true') return false;
-    if (mesEl.getAttribute('is_user') === 'true') {
-        return mesEl.offsetHeight >= 360;
-    }
     return true;
 }
 
-function ensureButtonOnMessage(mesEl) {
-    if (!shouldHaveButton(mesEl)) {
-        mesEl.querySelector(`:scope > .${BTN_CLASS}`)?.remove();
-        mesEl.classList.remove('yusora-has-top-btn');
+function findLastAiMessage(chatEl) {
+    const list = chatEl.querySelectorAll(':scope > .mes');
+    for (let i = list.length - 1; i >= 0; i--) {
+        if (isAiMessage(list[i])) return list[i];
+    }
+    return null;
+}
+
+function removeRowFromMessage(mesEl) {
+    mesEl.querySelector(`:scope > .${ROW_CLASS}`)?.remove();
+    mesEl.querySelector(`:scope > .${BTN_CLASS}`)?.remove();
+    mesEl.classList.remove('yusora-has-top-btn');
+}
+
+function ensureRowOnMessage(mesEl) {
+    // 清理旧版直接挂在 .mes 下的绝对定位按钮
+    mesEl.querySelector(`:scope > .${BTN_CLASS}`)?.remove();
+    mesEl.classList.add('yusora-has-top-btn');
+
+    let row = mesEl.querySelector(`:scope > .${ROW_CLASS}`);
+    if (row) {
+        // 确保独立一行始终位于该 AI 楼层的最底部
+        if (mesEl.lastElementChild !== row) {
+            mesEl.appendChild(row);
+        }
         return;
     }
-    mesEl.classList.add('yusora-has-top-btn');
-    let btn = mesEl.querySelector(`:scope > .${BTN_CLASS}`);
-    if (btn) return;
 
-    btn = document.createElement('button');
+    row = document.createElement('div');
+    row.className = ROW_CLASS;
+
+    const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = BTN_CLASS;
-    btn.title = '回到本条消息顶部';
-    btn.setAttribute('aria-label', '回到本条消息顶部');
+    btn.title = '回到本条 AI 回复顶部';
+    btn.setAttribute('aria-label', '回到本条 AI 回复顶部');
     btn.innerHTML = '<i class="fa-solid fa-arrow-up"></i><span>回到本楼顶部</span>';
     btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         scrollMessageToTop(mesEl);
     });
-    mesEl.appendChild(btn);
+
+    row.appendChild(btn);
+    mesEl.appendChild(row);
 }
 
 function removeAllButtons() {
-    const btns = document.querySelectorAll(`#chat .mes > .${BTN_CLASS}`);
-    for (let i = 0; i < btns.length; i++) {
-        btns[i].parentElement?.classList.remove('yusora-has-top-btn');
-        btns[i].remove();
+    const chatEl = document.getElementById('chat');
+    if (!chatEl) return;
+    const list = chatEl.querySelectorAll(':scope > .mes');
+    for (let i = 0; i < list.length; i++) {
+        removeRowFromMessage(list[i]);
     }
 }
 
@@ -150,9 +172,12 @@ function scanMessages() {
     }
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
+    const lastAi = findLastAiMessage(chatEl);
     const list = chatEl.querySelectorAll(':scope > .mes');
     for (let i = 0; i < list.length; i++) {
-        ensureButtonOnMessage(list[i]);
+        const mes = list[i];
+        if (mes === lastAi) ensureRowOnMessage(mes);
+        else removeRowFromMessage(mes);
     }
 }
 
@@ -188,7 +213,7 @@ function bindObserver(attempt = 0) {
             }
         }
     });
-    state.observer.observe(chatEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    state.observer.observe(chatEl, { childList: true, attributes: true, attributeFilter: ['class', 'is_user', 'is_system'] });
     scanMessages();
 }
 
@@ -209,7 +234,7 @@ export function getMesTopBtnState() {
         installed: state.installed,
         mobile: state.mobile,
         enabled: isActive(),
-        buttonCount: document.querySelectorAll(`#chat .mes > .${BTN_CLASS}`).length,
+        buttonCount: document.querySelectorAll(`#chat .mes > .${ROW_CLASS}`).length,
     };
 }
 
@@ -239,8 +264,10 @@ export function installMesTopBtn({ isEnabled: enabledGetter, eventSource, eventT
         for (const ev of [
             eventTypes.CHAT_CHANGED,
             eventTypes.MESSAGE_RECEIVED,
+            eventTypes.MESSAGE_SENT,
             eventTypes.CHARACTER_MESSAGE_RENDERED,
             eventTypes.MESSAGE_SWIPED,
+            eventTypes.MESSAGE_DELETED,
         ]) {
             if (ev) eventSource.on(ev, scheduleScan);
         }

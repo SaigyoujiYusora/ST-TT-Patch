@@ -250,7 +250,7 @@ async function appendSwipe(job, reply, meta) {
     if (!Array.isArray(msg.swipes) || typeof msg.swipe_id !== 'number') {
         msg.swipes = [msg.mes ?? ''];
         msg.swipe_id = 0;
-        msg.swipe_info = [{ send_date: msg.send_date, gen_started: msg.gen_started, gen_finished: msg.gen_finished, extra: structuredClone(msg.extra ?? {}) }];
+        msg.swipe_info = [{ send_date: msg.send_date, gen_started: msg.gen_started, gen_finished: msg.gen_finished, extra: cloneGenerateData(msg.extra ?? {}) }];
     }
     if (!Array.isArray(msg.swipe_info)) msg.swipe_info = [];
     try { ST.syncMesToSwipe?.(job.mesId); } catch { /* ignore */ }
@@ -260,6 +260,7 @@ async function appendSwipe(job, reply, meta) {
         model: meta.model,
         reasoning: reply.reasoning || '',
         reasoning_duration: null,
+        bgswipe_pending_receive: true,
     };
     if (reply.reasoningType) extra.reasoning_type = reply.reasoningType;
     const pu = c.powerUserSettings;
@@ -385,6 +386,44 @@ function cancelAll() {
     render();
 }
 
+async function hydratePendingSwipeIfNeeded(mesId) {
+    const c = ctx();
+    const msg = c.chat?.[mesId];
+    if (!msg || typeof msg.swipe_id !== 'number') return;
+    const swipeId = msg.swipe_id;
+    const infoExtra = msg.swipe_info?.[swipeId]?.extra;
+    const msgExtra = msg.extra;
+    const isPending = Boolean(infoExtra?.bgswipe_pending_receive || msgExtra?.bgswipe_pending_receive);
+    if (!isPending) return;
+
+    // 先清掉标记，防止重入或下次再切回该页时重复触发 MVU / 脚本
+    if (infoExtra && 'bgswipe_pending_receive' in infoExtra) delete infoExtra.bgswipe_pending_receive;
+    if (msgExtra && 'bgswipe_pending_receive' in msgExtra) delete msgExtra.bgswipe_pending_receive;
+
+    const prevMes = msg.mes;
+    const et = c.eventTypes;
+    try {
+        // 补发原生新滑动的 MESSAGE_RECEIVED，让 MVU（<StatusPlaceHolderImpl/> / <UpdateVariable>）、
+        // JS-Slash-Runner、st-chatu8 等后处理脚本完整作用于这一页
+        if (et?.MESSAGE_RECEIVED && c.eventSource?.emit) {
+            await c.eventSource.emit(et.MESSAGE_RECEIVED, mesId, 'swipe');
+        }
+        // 同步脚本修改后的正文回 swipes 并刷新该楼层渲染
+        if (Array.isArray(msg.swipes) && swipeId < msg.swipes.length && msg.mes !== prevMes) {
+            msg.swipes[swipeId] = msg.mes;
+        }
+        if (typeof ST.updateMessageBlock === 'function') {
+            ST.updateMessageBlock(mesId, msg);
+        }
+        if (et?.CHARACTER_MESSAGE_RENDERED && c.eventSource?.emit) {
+            await c.eventSource.emit(et.CHARACTER_MESSAGE_RENDERED, mesId);
+        }
+        await c.saveChat?.();
+    } catch (e) {
+        console.warn(LOG, 'hydratePendingSwipeIfNeeded failed:', e);
+    }
+}
+
 async function jumpTo(done) {
     if (!done) return;
     const c = ctx();
@@ -392,6 +431,7 @@ async function jumpTo(done) {
     if (done.mesId !== c.chat.length - 1) return toast('warning', '这条消息已不是最后一条，酒馆不允许切换它的滑动。');
     if (isMainBusy()) return toast('warning', '酒馆正在生成，稍后再切换。');
     await c.swipe.to(null, 'right', { message: done.message, forceSwipeId: done.swipeId });
+    await hydratePendingSwipeIfNeeded(done.mesId);
     state.done = null;
     render();
 }
@@ -531,7 +571,15 @@ function bindEvents() {
         if (ev) eventSource.on(ev, onNewMessage);
     }
     const rerender = () => setTimeout(() => { syncButtons(); render(); }, 0);
-    for (const ev of [et.APP_READY, et.MESSAGE_SWIPED, et.CHARACTER_MESSAGE_RENDERED, et.USER_MESSAGE_RENDERED, et.MORE_MESSAGES_LOADED, et.MESSAGE_UPDATED, et.MESSAGE_EDITED]) {
+    if (et.MESSAGE_SWIPED) {
+        eventSource.on(et.MESSAGE_SWIPED, (mesId) => {
+            if (typeof mesId === 'number' && Number.isFinite(mesId)) {
+                setTimeout(() => { hydratePendingSwipeIfNeeded(mesId); }, 0);
+            }
+            rerender();
+        });
+    }
+    for (const ev of [et.APP_READY, et.CHARACTER_MESSAGE_RENDERED, et.USER_MESSAGE_RENDERED, et.MORE_MESSAGES_LOADED, et.MESSAGE_UPDATED, et.MESSAGE_EDITED]) {
         if (ev) eventSource.on(ev, rerender);
     }
     return true;
