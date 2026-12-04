@@ -58,6 +58,7 @@ const state = {
 };
 
 let isEnabledFn = () => true;
+let isForceUnlockedFn = () => false;
 
 export function isMobilePlatform() {
     if (typeof navigator === 'undefined') return false;
@@ -68,8 +69,12 @@ export function isMobilePlatform() {
     return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua);
 }
 
+function isPlatformAllowed() {
+    return Boolean(state.mobile || isForceUnlockedFn());
+}
+
 function isActive() {
-    return Boolean(state.mobile && state.enabled && isEnabledFn());
+    return Boolean(isPlatformAllowed() && state.enabled && isEnabledFn());
 }
 
 function injectStyle() {
@@ -190,7 +195,7 @@ function scheduleScan() {
 }
 
 function bindObserver(attempt = 0) {
-    if (!state.mobile) return;
+    if (!isPlatformAllowed()) return;
     const chatEl = document.getElementById('chat');
     if (!chatEl) {
         if (attempt < 40) setTimeout(() => bindObserver(attempt + 1), 250);
@@ -238,9 +243,12 @@ export function getMesTopBtnState() {
     };
 }
 
-export function installMesTopBtn({ isEnabled: enabledGetter, eventSource, eventTypes } = {}) {
+export function installMesTopBtn({ isEnabled: enabledGetter, isForceUnlocked: unlockedGetter, eventSource, eventTypes } = {}) {
     if (typeof enabledGetter === 'function') {
         isEnabledFn = enabledGetter;
+    }
+    if (typeof unlockedGetter === 'function') {
+        isForceUnlockedFn = unlockedGetter;
     }
     state.mobile = isMobilePlatform();
     if (state.installed) {
@@ -249,16 +257,6 @@ export function installMesTopBtn({ isEnabled: enabledGetter, eventSource, eventT
     }
     state.installed = true;
     state.enabled = Boolean(isEnabledFn());
-
-    if (!state.mobile) {
-        console.info(LOG, 'skipped (desktop platform)');
-        return;
-    }
-
-    if (isActive()) {
-        injectStyle();
-        bindObserver(0);
-    }
 
     if (eventSource?.on && eventTypes) {
         for (const ev of [
@@ -272,5 +270,15 @@ export function installMesTopBtn({ isEnabled: enabledGetter, eventSource, eventT
             if (ev) eventSource.on(ev, scheduleScan);
         }
     }
-    console.info(LOG, 'installed (mobile)');
+
+    if (!isPlatformAllowed()) {
+        console.info(LOG, 'dormant (desktop platform)');
+        return;
+    }
+
+    if (isActive()) {
+        injectStyle();
+        bindObserver(0);
+    }
+    console.info(LOG, 'installed');
 }

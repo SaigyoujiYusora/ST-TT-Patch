@@ -231,7 +231,7 @@ async function requestReply(api, generateData, signal, onProgress) {
 function extractTextFromToolCalls(toolCalls) {
     if (!Array.isArray(toolCalls) || !toolCalls.length) return '';
 
-    // 1. 若安装了 SPreset 预设输出预处理器，优先交给它按预设规则还原（保持与正常生成 100% 一致）
+    // 1. 若安装了 SPreset 预设输出预处理器，优先交给它按预设规则还原（兼容返回对象、就地修改或返回字符串）
     if (typeof globalThis.preprocessSPresetNonStreamingMessage === 'function') {
         try {
             const synthetic = {
@@ -242,7 +242,9 @@ function extractTextFromToolCalls(toolCalls) {
                 }],
             };
             const processed = globalThis.preprocessSPresetNonStreamingMessage(synthetic);
-            const spText = processed?.choices?.[0]?.message?.content;
+            const spText = typeof processed === 'string'
+                ? processed
+                : (processed?.choices?.[0]?.message?.content ?? synthetic.choices[0].message.content);
             if (typeof spText === 'string' && spText.trim()) {
                 return spText;
             }
@@ -251,9 +253,14 @@ function extractTextFromToolCalls(toolCalls) {
         }
     }
 
-    // 2. 通用兜底：解析工具调用参数 JSON，按常见字段组合还原正文
+    // 2. 通用兜底：若同时存在辅助查询工具（如 context）与回复工具，过滤掉辅助查询工具防止 "sync" 混入正文
+    const hasNonContext = toolCalls.some((tc) => String(tc?.function?.name ?? tc?.name ?? '').toLowerCase() !== 'context');
+    const targets = hasNonContext
+        ? toolCalls.filter((tc) => String(tc?.function?.name ?? tc?.name ?? '').toLowerCase() !== 'context')
+        : toolCalls;
+
     const parts = [];
-    for (const tc of toolCalls) {
+    for (const tc of targets) {
         const rawArgs = tc?.function?.arguments ?? tc?.arguments;
         if (typeof rawArgs !== 'string' || !rawArgs.trim()) continue;
         try {

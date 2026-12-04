@@ -847,6 +847,8 @@ function installSettingsPanel(fix) {
         settings().unlockAllChecks = !Boolean(settings().unlockAllChecks);
         saveSettingsDebounced();
         refreshFeatureAvailability();
+        refreshMesTopBtn();
+        installStyle();
     });
 
     refreshFeatureAvailability();
@@ -965,7 +967,7 @@ function installSettingsPanel(fix) {
 // ---------- init ----------
 
 function initBaiBaiParts(fix) {
-    if (!isTauriTavern()) {
+    if (!isTauriTavern() && !settings().unlockAllChecks) {
         console.info(`${LOG} BaiBai parts skipped (not TauriTavern)`);
         return;
     }
@@ -1034,6 +1036,7 @@ function init() {
     });
     installMesTopBtn({
         isEnabled: () => Boolean(settings().mesTopBtn),
+        isForceUnlocked: () => Boolean(settings().unlockAllChecks),
         eventSource,
         eventTypes,
     });
