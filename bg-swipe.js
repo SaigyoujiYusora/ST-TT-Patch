@@ -66,6 +66,7 @@ const state = {
     enabled: true,
     uiBound: false,
     eventsBound: false,
+    confirming: false,
     /** @type {{chatId:string, mesId:number, message:object, controller:AbortController}|null} */
     job: null,
     /** @type {{chatId:string, message:object, mesId:number, swipeId:number}|null} */
@@ -312,12 +313,42 @@ async function runJob(mesId) {
     }
 }
 
-function onTrigger(mesId) {
+async function confirmBgSwipe() {
+    const c = ctx();
+    const title = '后台生成新滑动';
+    const msg = '确定要在后台为当前最新回复再生成一条新滑动吗？（不会切走当前阅读页面）';
+    try {
+        if (typeof c?.Popup?.show?.confirm === 'function') {
+            return Boolean(await c.Popup.show.confirm(title, msg));
+        }
+        if (typeof c?.callGenericPopup === 'function') {
+            const confirmType = c.POPUP_TYPE?.CONFIRM ?? 2;
+            return Boolean(await c.callGenericPopup(`<h4>${title}</h4><p>${msg}</p>`, confirmType));
+        }
+    } catch (e) {
+        console.warn(LOG, 'confirm popup failed, fallback to window.confirm', e);
+    }
+    return window.confirm(msg);
+}
+
+async function onTrigger(mesId) {
     if (!isEnabled()) return;
     if (state.job) {
         return toast('info', '正在后台生成中，请等待完成');
     }
+    if (state.confirming) return;
     if (!checkTarget(mesId)) return;
+
+    state.confirming = true;
+    let confirmed = false;
+    try {
+        confirmed = await confirmBgSwipe();
+    } finally {
+        state.confirming = false;
+    }
+    if (!confirmed) return;
+    if (!isEnabled() || state.job || !checkTarget(mesId)) return;
+
     if (isMainBusy()) toast('info', '酒馆正在生成，结束后会自动开始后台生成。');
     runJob(mesId);
 }
@@ -383,18 +414,32 @@ function render() {
     }
 }
 
+function placeButtonBeforeEllipsis($container) {
+    // 清理旧版本留在 .extraMesButtons 里的按钮，避免重复
+    $container.find('.extraMesButtons .bgswipe_btn').remove();
+    const $buttons = $container.find('.mes_buttons').first();
+    if (!$buttons.length) return;
+    if ($buttons.children('.bgswipe_btn').length) return;
+    const $hint = $buttons.children('.extraMesButtonsHint').first();
+    if ($hint.length) {
+        $hint.before(BTN_HTML);
+    } else {
+        $buttons.prepend(BTN_HTML);
+    }
+}
+
 function syncButtons() {
     const $ = getJQ();
     if (typeof $ !== 'function') return;
     if (!isEnabled()) {
-        $('#message_template .extraMesButtons .bgswipe_btn').remove();
-        $('#chat .mes .extraMesButtons .bgswipe_btn').remove();
+        $('#message_template .bgswipe_btn').remove();
+        $('#chat .mes .bgswipe_btn').remove();
         return;
     }
-    const tpl = $('#message_template .extraMesButtons');
-    if (tpl.length && !tpl.find('.bgswipe_btn').length) tpl.prepend(BTN_HTML);
-    $('#chat .mes .extraMesButtons').each(function () {
-        if (!$(this).find('.bgswipe_btn').length) $(this).prepend(BTN_HTML);
+    const $tpl = $('#message_template');
+    if ($tpl.length) placeButtonBeforeEllipsis($tpl);
+    $('#chat .mes').each(function () {
+        placeButtonBeforeEllipsis($(this));
     });
 }
 
