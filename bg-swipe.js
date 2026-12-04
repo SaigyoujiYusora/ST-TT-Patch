@@ -172,19 +172,32 @@ async function buildGenerateData() {
     return cloneGenerateData(data);
 }
 
-// ---------- 发送请求：独立 AbortController，非流式 ----------
+// ---------- 发送请求：独立 AbortController，遵循用户流式设置防 Cloudflare 100s/120s 520 超时 ----------
 
-async function requestReply(api, generateData, signal) {
+async function requestReply(api, generateData, signal, onProgress) {
     const c = ctx();
     if (api === 'openai') {
         let messages = generateData.prompt;
         const ev = { chat: messages, dryRun: false };
         await c.eventSource.emit(c.eventTypes.CHAT_COMPLETION_PROMPT_READY, ev);
         messages = ev.chat;
-        const data = await OAI.sendOpenAIRequest('quiet', messages, signal, { allowToolCalls: false });
+        // 必须传 'swipe' 而非 'quiet'：SillyTavern 在 type === 'quiet' 时会强行关闭 stream_openai，
+        // 导致长回复超过 100~120s 无响应触发 Cloudflare 520/524 超时截断。
+        const data = await OAI.sendOpenAIRequest('swipe', messages, signal, { allowToolCalls: false });
         if (typeof data === 'function') {
             let last = null;
-            for await (const chunk of data()) last = chunk;
+            let lastUiAt = 0;
+            for await (const chunk of data()) {
+                last = chunk;
+                if (onProgress) {
+                    const now = performance.now();
+                    if (now - lastUiAt >= 500) {
+                        lastUiAt = now;
+                        const len = (chunk?.text?.length || 0) + (chunk?.state?.reasoning?.length || 0);
+                        onProgress(len);
+                    }
+                }
+            }
             return { text: last?.text ?? '', reasoning: last?.state?.reasoning ?? '', data: null };
         }
         return { data };
@@ -307,7 +320,13 @@ async function runJob(mesId) {
         const generateData = await buildGenerateData();
         if (!isJobTargetValid(job)) throw new Error('消息已变化');
         job.controller.signal.throwIfAborted();
-        const result = await requestReply(api, generateData, job.controller.signal);
+        const result = await requestReply(api, generateData, job.controller.signal, (chars) => {
+            if (state.job !== job) return;
+            const $ = getJQ();
+            if (typeof $ !== 'function') return;
+            const label = chars >= 1000 ? `${(chars / 1000).toFixed(1)}k 字` : `${chars} 字`;
+            $(`#chat .mes[mesid="${job.mesId}"] .bgswipe-running > span`).first().text(`后台生成新滑动中… (${label})`);
+        });
         job.controller.signal.throwIfAborted();
         const reply = extractReply(api, result);
         await waitMainIdle(job);
