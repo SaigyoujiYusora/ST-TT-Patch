@@ -1,0 +1,11 @@
+{
+  "display_name": "magical pc的酒馆补丁",
+  "loading_order": 1,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "",
+  "author": "magical pc",
+  "version": "0.2.9",
+  "homePage": "https://github.com/SaigyoujiYusora/ST-TT-Patch"
+}

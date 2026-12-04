@@ -1,0 +1,522 @@
+// 后台滑动生成模块 (整合自 ST-TT-BgSwipe 0.1.1)
+// 在不切换当前显示滑动的情况下，为最后一条 AI 消息在后台再生成一个新滑动。
+
+import * as ST from '../../../../script.js';
+import * as OAI from '../../../openai.js';
+import * as REASON from '../../../reasoning.js';
+import * as RA from '../../../RossAscends-mods.js';
+import * as REGEX from '../../regex/engine.js';
+
+const LOG = '[ST-TT-Patch][BgSwipe]';
+const STYLE_ID = 'yusora-bgswipe-style';
+const TITLE = '后台生成新滑动';
+const BTN_HTML = `<div title="${TITLE}" aria-label="${TITLE}" class="mes_button bgswipe_btn fa-solid fa-layer-group interactable" tabindex="0" role="button"></div>`;
+
+const BGSWIPE_CSS = `
+#chat .mes:not(.last_mes) .bgswipe_btn,
+#chat .mes[is_user="true"] .bgswipe_btn,
+#chat .mes[is_system="true"] .bgswipe_btn {
+    display: none !important;
+}
+#chat .bgswipe_btn.bgswipe-busy {
+    color: var(--SmartThemeQuoteColor, #e18a24);
+    animation: bgswipe-pulse 1.2s ease-in-out infinite;
+    opacity: 0.7;
+}
+@keyframes bgswipe-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+}
+#chat .bgswipe-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin: 4px 0 2px;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 0.82em;
+    line-height: 1.6;
+    opacity: 0.9;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.25));
+    user-select: none;
+    align-self: flex-start;
+    width: fit-content;
+}
+#chat .bgswipe-chip .bgswipe-act {
+    cursor: pointer;
+    padding: 0 4px;
+    border-radius: 8px;
+}
+#chat .bgswipe-chip .bgswipe-jump {
+    text-decoration: underline;
+    color: var(--SmartThemeQuoteColor, #e18a24);
+}
+#chat .bgswipe-chip .bgswipe-act:hover {
+    background: rgba(255, 255, 255, 0.12);
+}
+#chat .bgswipe-done > .fa-check {
+    color: #5cb85c;
+}
+`;
+
+const state = {
+    installed: false,
+    enabled: true,
+    uiBound: false,
+    eventsBound: false,
+    /** @type {{chatId:string, mesId:number, message:object, controller:AbortController}|null} */
+    job: null,
+    /** @type {{chatId:string, message:object, mesId:number, swipeId:number}|null} */
+    done: null,
+};
+
+let isEnabledFn = () => true;
+
+const ctx = () => globalThis.SillyTavern?.getContext?.() ?? {};
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const chatIdNow = () => String(ctx().getCurrentChatId?.() ?? '');
+
+function toast(kind, msg, title = '后台滑动', opts = {}) {
+    try { return globalThis.toastr?.[kind]?.(msg, title, opts); } catch { console.log(LOG, msg); }
+}
+
+function isEnabled() {
+    return Boolean(state.enabled && isEnabledFn());
+}
+
+function isMainBusy() {
+    const b = document.body.dataset;
+    let swipeState = 'none';
+    try { swipeState = ctx().swipe?.state?.() ?? 'none'; } catch { /* ignore */ }
+    const sendPress = typeof ST.isGenerating === 'function' ? ST.isGenerating() : false;
+    return sendPress || b.generating === 'true' || b.swiping === 'true' || swipeState !== 'none';
+}
+
+async function waitMainIdle(job) {
+    while (isMainBusy()) {
+        if (job?.controller.signal.aborted) throw job.controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        try { await Promise.race([ctx().waitForGenerationIdle?.(), sleep(1000)]); } catch { /* ignore */ }
+        await sleep(250);
+    }
+}
+
+function isJobTargetValid(job) {
+    const chat = ctx().chat;
+    return Array.isArray(chat) && chatIdNow() === job.chatId && chat[job.mesId] === job.message;
+}
+
+function checkTarget(mesId, { quiet = false } = {}) {
+    const c = ctx();
+    const fail = (m) => { if (!quiet) toast('warning', m); return false; };
+    if (!isEnabled()) return fail('「后台滑动生成」开关已关闭。');
+    if (c.groupId) return fail('暂不支持群聊。');
+    if (!['openai', 'textgenerationwebui'].includes(c.mainApi)) return fail('目前只支持「聊天补全」和「文本补全」接口。');
+    if (!chatIdNow()) return fail('请先打开一个聊天。');
+    const msg = c.chat?.[mesId];
+    if (!msg || msg.is_user || msg.is_system || msg.role === 'tool' || Array.isArray(msg.tool_calls) || msg.extra?.isSmallSys || msg.extra?.swipeable === false) {
+        return fail('只能给 AI 消息生成滑动。');
+    }
+    if (mesId !== c.chat.length - 1) return fail('只能给最后一条 AI 消息后台生成滑动。');
+    return true;
+}
+
+// ---------- prompt：走酒馆自己的 swipe 组装流程（dryRun，不动聊天界面） ----------
+
+let capturing = false;
+let captured = null;
+function onAfterData(data, dryRun) {
+    if (capturing && dryRun) captured = data;
+}
+
+async function buildGenerateData() {
+    captured = null;
+    capturing = true;
+    try {
+        await ST.Generate('swipe', { signal: new AbortController().signal }, true);
+    } finally {
+        capturing = false;
+    }
+    const data = captured;
+    captured = null;
+    if (!data || data.prompt == null) throw new Error('无法组装提示词（没有选中角色或预设出错）');
+    return structuredClone(data);
+}
+
+// ---------- 发送请求：独立 AbortController，非流式 ----------
+
+async function requestReply(api, generateData, signal) {
+    const c = ctx();
+    if (api === 'openai') {
+        let messages = generateData.prompt;
+        const ev = { chat: messages, dryRun: false };
+        await c.eventSource.emit(c.eventTypes.CHAT_COMPLETION_PROMPT_READY, ev);
+        messages = ev.chat;
+        const data = await OAI.sendOpenAIRequest('quiet', messages, signal, { allowToolCalls: false });
+        if (typeof data === 'function') {
+            let last = null;
+            for await (const chunk of data()) last = chunk;
+            return { text: last?.text ?? '', reasoning: last?.state?.reasoning ?? '', data: null };
+        }
+        return { data };
+    }
+    const body = { ...generateData, stream: false };
+    if ('streaming' in body) body.streaming = false;
+    const res = await fetch(ST.getGenerateUrl(api), {
+        method: 'POST',
+        headers: c.getRequestHeaders(),
+        cache: 'no-cache',
+        body: JSON.stringify(body),
+        signal,
+    });
+    if (!res.ok) {
+        let detail = '';
+        try { detail = JSON.stringify(await res.json()); } catch { /* ignore */ }
+        throw new Error(`接口返回 ${res.status} ${detail}`.trim());
+    }
+    return { data: await res.json() };
+}
+
+function extractReply(api, result) {
+    const c = ctx();
+    const pu = c.powerUserSettings;
+    let text, reasoning;
+    if (result.data) {
+        const data = result.data;
+        if (data?.error) throw new Error(data?.response || data?.error?.message || '接口返回错误');
+        text = c.extractMessageFromData(data, api);
+        reasoning = REASON.extractReasoningFromData?.(data, data?.requestContext ?? {}) ?? '';
+    } else {
+        text = result.text;
+        reasoning = result.reasoning;
+    }
+    text = String(text ?? '');
+    reasoning = String(reasoning ?? '');
+    let reasoningType;
+    if (!reasoning && pu?.reasoning?.auto_parse && typeof c.parseReasoningFromString === 'function') {
+        const parsed = c.parseReasoningFromString(text);
+        if (parsed) {
+            reasoning = parsed.reasoning;
+            text = parsed.content;
+            reasoningType = 'parsed';
+        }
+    }
+    if (reasoning) {
+        try { reasoning = REGEX.getRegexedString(reasoning, REGEX.regex_placement.REASONING); } catch { /* ignore */ }
+        if (pu?.trim_spaces) reasoning = reasoning.trim();
+    }
+    text = ST.cleanUpMessage({ getMessage: text, isImpersonate: false, isContinue: false, displayIncompleteSentences: false });
+    if (!text.trim()) throw new Error('模型返回了空内容');
+    return { text, reasoning, reasoningType };
+}
+
+// ---------- 写入新滑动（不改 swipe_id） ----------
+
+async function appendSwipe(job, reply, meta) {
+    const c = ctx();
+    const msg = job.message;
+    if (typeof ST.hydrateChatMessageSwipes === 'function' && msg.tt_swipe_cold) {
+        if (!await ST.hydrateChatMessageSwipes(job.mesId)) throw new Error('消息已变化');
+    }
+    if (!Array.isArray(msg.swipes) || typeof msg.swipe_id !== 'number') {
+        msg.swipes = [msg.mes ?? ''];
+        msg.swipe_id = 0;
+        msg.swipe_info = [{ send_date: msg.send_date, gen_started: msg.gen_started, gen_finished: msg.gen_finished, extra: structuredClone(msg.extra ?? {}) }];
+    }
+    if (!Array.isArray(msg.swipe_info)) msg.swipe_info = [];
+    try { ST.syncMesToSwipe?.(job.mesId); } catch { /* ignore */ }
+
+    const extra = {
+        api: meta.api,
+        model: meta.model,
+        reasoning: reply.reasoning || '',
+        reasoning_duration: null,
+    };
+    if (reply.reasoningType) extra.reasoning_type = reply.reasoningType;
+    const pu = c.powerUserSettings;
+    if (pu?.message_token_count_enabled || pu?.message_token_rate_enabled) {
+        try { extra.token_count = await c.getTokenCountAsync((reply.reasoning || '') + reply.text, 0); } catch { /* ignore */ }
+    }
+    if (!isJobTargetValid(job)) throw new Error('消息已变化');
+
+    const swipeId = msg.swipes.length;
+    msg.swipes.push(reply.text);
+    for (let i = 0; i < swipeId; i++) {
+        if (!msg.swipe_info[i] || typeof msg.swipe_info[i] !== 'object') msg.swipe_info[i] = { send_date: msg.send_date, extra: {} };
+    }
+    msg.swipe_info[swipeId] = {
+        send_date: typeof RA.getMessageTimeStamp === 'function' ? RA.getMessageTimeStamp() : new Date().toISOString(),
+        gen_started: meta.started,
+        gen_finished: new Date(),
+        extra,
+    };
+    msg.swipe_info.length = msg.swipes.length;
+    return swipeId;
+}
+
+async function refreshCounter(mesId) {
+    try {
+        if (typeof ST.updateSwipeCounter === 'function') await ST.updateSwipeCounter(mesId);
+        else ctx().swipe?.refresh?.(true, false);
+    } catch (e) { console.warn(LOG, 'counter refresh failed', e); }
+}
+
+// ---------- 任务 ----------
+
+async function runJob(mesId) {
+    const c = ctx();
+    const job = { chatId: chatIdNow(), mesId, message: c.chat[mesId], controller: new AbortController() };
+    state.job = job;
+    if (state.done && state.done.message === job.message) state.done = null;
+    render();
+    try {
+        await waitMainIdle(job);
+        if (!isJobTargetValid(job) || mesId !== ctx().chat.length - 1) throw new Error('消息已变化');
+        const api = ctx().mainApi;
+        const meta = { api: ST.getGeneratingApi?.() ?? api, model: ST.getGeneratingModel?.() ?? '', started: new Date() };
+        const generateData = await buildGenerateData();
+        if (!isJobTargetValid(job)) throw new Error('消息已变化');
+        job.controller.signal.throwIfAborted();
+        const result = await requestReply(api, generateData, job.controller.signal);
+        job.controller.signal.throwIfAborted();
+        const reply = extractReply(api, result);
+        await waitMainIdle(job);
+        if (!isJobTargetValid(job) || mesId !== ctx().chat.length - 1) throw new Error('消息已变化');
+        const swipeId = await appendSwipe(job, reply, meta);
+        await refreshCounter(mesId);
+        await ctx().saveChat();
+        state.done = { chatId: job.chatId, message: job.message, mesId, swipeId };
+        const total = job.message.swipes.length;
+        toast('success', `新滑动 ${swipeId + 1}/${total} 已生成，点这里查看`, '后台滑动', {
+            timeOut: 6000,
+            onclick: () => jumpTo(state.done),
+        });
+    } catch (err) {
+        const aborted = job.controller.signal.aborted || err?.name === 'AbortError';
+        if (aborted) {
+            const why = job.controller.signal.reason?.message;
+            toast('info', why === 'Chat changed' ? '聊天已切换，后台生成已中止。'
+                : why === 'Message deleted' ? '目标消息已删除，后台生成已中止。'
+                    : why === 'Superseded' ? '有新消息了，后台生成已中止（结果不会追加）。'
+                        : '已取消后台生成。');
+        } else if (String(err?.message) === '消息已变化') {
+            toast('warning', '聊天或消息已变化，这次后台生成的结果已丢弃。');
+        } else {
+            console.error(LOG, err);
+            toast('error', `后台生成失败：${err?.message || err}`);
+        }
+    } finally {
+        if (state.job === job) state.job = null;
+        render();
+    }
+}
+
+function onTrigger(mesId) {
+    if (!isEnabled()) return;
+    if (state.job) {
+        return toast('info', '正在后台生成中，请等待完成');
+    }
+    if (!checkTarget(mesId)) return;
+    if (isMainBusy()) toast('info', '酒馆正在生成，结束后会自动开始后台生成。');
+    runJob(mesId);
+}
+
+function cancelAll() {
+    state.job?.controller.abort(new DOMException('Cancelled', 'AbortError'));
+    render();
+}
+
+async function jumpTo(done) {
+    if (!done) return;
+    const c = ctx();
+    if (chatIdNow() !== done.chatId || c.chat[done.mesId] !== done.message) return toast('warning', '消息已变化，无法跳转。');
+    if (done.mesId !== c.chat.length - 1) return toast('warning', '这条消息已不是最后一条，酒馆不允许切换它的滑动。');
+    if (isMainBusy()) return toast('warning', '酒馆正在生成，稍后再切换。');
+    await c.swipe.to(null, 'right', { message: done.message, forceSwipeId: done.swipeId });
+    state.done = null;
+    render();
+}
+
+// ---------- 样式与 UI ----------
+
+function syncStyle() {
+    const existing = document.getElementById(STYLE_ID);
+    if (isEnabled()) {
+        if (!existing) {
+            const style = document.createElement('style');
+            style.id = STYLE_ID;
+            style.textContent = BGSWIPE_CSS;
+            document.head.append(style);
+        }
+    } else if (existing) {
+        existing.remove();
+    }
+}
+
+function getJQ() {
+    return globalThis.jQuery || globalThis.$;
+}
+
+function render() {
+    const $ = getJQ();
+    if (typeof $ !== 'function') return;
+    $('#chat .bgswipe-chip').remove();
+    $('#chat .bgswipe_btn').removeClass('bgswipe-busy');
+    if (!isEnabled()) return;
+    const c = ctx();
+    const job = state.job;
+    if (job && chatIdNow() === job.chatId && c.chat?.[job.mesId] === job.message) {
+        const mes = $(`#chat .mes[mesid="${job.mesId}"]`);
+        mes.find('.bgswipe_btn').addClass('bgswipe-busy');
+        const chip = $(`<div class="bgswipe-chip bgswipe-running"><i class="fa-solid fa-spinner fa-spin"></i><span>后台生成新滑动中…</span><span class="bgswipe-act bgswipe-cancel" title="取消" role="button" tabindex="0"><i class="fa-solid fa-xmark"></i></span></div>`);
+        mes.find('.mes_block').first().append(chip);
+        return;
+    }
+    const d = state.done;
+    if (d && chatIdNow() === d.chatId && c.chat?.[d.mesId] === d.message && d.message.swipe_id !== d.swipeId) {
+        const mes = $(`#chat .mes[mesid="${d.mesId}"]`);
+        const chip = $(`<div class="bgswipe-chip bgswipe-done"><i class="fa-solid fa-check"></i><span>新滑动 ${d.swipeId + 1}/${d.message.swipes?.length ?? '?'} 已生成</span><span class="bgswipe-act bgswipe-jump" role="button" tabindex="0">查看</span><span class="bgswipe-act bgswipe-dismiss" title="关闭" role="button" tabindex="0"><i class="fa-solid fa-xmark"></i></span></div>`);
+        mes.find('.mes_block').first().append(chip);
+    } else if (d && (chatIdNow() !== d.chatId || c.chat?.[d.mesId] !== d.message || d.message.swipe_id === d.swipeId)) {
+        state.done = null;
+    }
+}
+
+function syncButtons() {
+    const $ = getJQ();
+    if (typeof $ !== 'function') return;
+    if (!isEnabled()) {
+        $('#message_template .extraMesButtons .bgswipe_btn').remove();
+        $('#chat .mes .extraMesButtons .bgswipe_btn').remove();
+        return;
+    }
+    const tpl = $('#message_template .extraMesButtons');
+    if (tpl.length && !tpl.find('.bgswipe_btn').length) tpl.prepend(BTN_HTML);
+    $('#chat .mes .extraMesButtons').each(function () {
+        if (!$(this).find('.bgswipe_btn').length) $(this).prepend(BTN_HTML);
+    });
+}
+
+function bindUi() {
+    if (state.uiBound) return true;
+    const $ = getJQ();
+    if (typeof $ !== 'function') return false;
+    state.uiBound = true;
+    $(document).on('click.yusoraBgSwipe', '#chat .bgswipe_btn', function (e) {
+        if (!isEnabled()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const mesId = Number($(this).closest('.mes').attr('mesid'));
+        if (Number.isFinite(mesId)) onTrigger(mesId);
+    });
+    $(document).on('click.yusoraBgSwipe', '#chat .bgswipe-cancel', (e) => {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        cancelAll();
+    });
+    $(document).on('click.yusoraBgSwipe', '#chat .bgswipe-jump', (e) => {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        jumpTo(state.done);
+    });
+    $(document).on('click.yusoraBgSwipe', '#chat .bgswipe-dismiss', (e) => {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        state.done = null;
+        render();
+    });
+    return true;
+}
+
+function bindEvents() {
+    if (state.eventsBound) return true;
+    const { eventSource, eventTypes: et } = ctx();
+    if (!eventSource?.on || !et) return false;
+    state.eventsBound = true;
+    eventSource.on(et.GENERATE_AFTER_DATA, onAfterData);
+    eventSource.on(et.CHAT_CHANGED, () => {
+        if (state.job && chatIdNow() !== state.job.chatId) {
+            state.job.controller.abort(new DOMException('Chat changed', 'AbortError'));
+        }
+        state.done = null;
+        setTimeout(() => { syncButtons(); render(); }, 0);
+    });
+    eventSource.on(et.MESSAGE_DELETED, () => {
+        if (state.job && !isJobTargetValid(state.job)) {
+            state.job.controller.abort(new DOMException('Message deleted', 'AbortError'));
+        }
+        setTimeout(render, 0);
+    });
+    const onNewMessage = () => {
+        const j = state.job;
+        if (j && (chatIdNow() !== j.chatId || ctx().chat?.[ctx().chat.length - 1] !== j.message)) {
+            j.controller.abort(new DOMException('Superseded', 'AbortError'));
+        }
+    };
+    for (const ev of [et.MESSAGE_SENT, et.MESSAGE_RECEIVED]) {
+        if (ev) eventSource.on(ev, onNewMessage);
+    }
+    const rerender = () => setTimeout(() => { syncButtons(); render(); }, 0);
+    for (const ev of [et.APP_READY, et.MESSAGE_SWIPED, et.CHARACTER_MESSAGE_RENDERED, et.USER_MESSAGE_RENDERED, et.MORE_MESSAGES_LOADED, et.MESSAGE_UPDATED, et.MESSAGE_EDITED]) {
+        if (ev) eventSource.on(ev, rerender);
+    }
+    return true;
+}
+
+function bootstrap(attempt = 0) {
+    const uiOk = bindUi();
+    const evOk = bindEvents();
+    syncStyle();
+    syncButtons();
+    render();
+    if ((!uiOk || !evOk) && attempt < 40) {
+        setTimeout(() => bootstrap(attempt + 1), 250);
+    }
+}
+
+export function refreshBgSwipe() {
+    state.enabled = Boolean(isEnabledFn());
+    if (!state.enabled) {
+        if (state.job) {
+            state.job.controller.abort(new DOMException('Disabled', 'AbortError'));
+        }
+        state.done = null;
+    }
+    syncStyle();
+    syncButtons();
+    render();
+}
+
+export function getBgSwipeState() {
+    return {
+        installed: state.installed,
+        enabled: isEnabled(),
+        running: Boolean(state.job),
+        done: state.done ? { mesId: state.done.mesId, swipeId: state.done.swipeId } : null,
+        trigger: onTrigger,
+        cancel: cancelAll,
+        jump: () => jumpTo(state.done),
+    };
+}
+
+export function installBgSwipe(options = {}) {
+    if (typeof options.isEnabled === 'function') {
+        isEnabledFn = options.isEnabled;
+    }
+    state.enabled = Boolean(isEnabledFn());
+    if (!state.installed) {
+        state.installed = true;
+        globalThis.ttBgSwipe = {
+            state,
+            trigger: onTrigger,
+            cancel: cancelAll,
+            jump: () => jumpTo(state.done),
+            version: '0.1.1-merged',
+        };
+        bootstrap();
+    } else {
+        refreshBgSwipe();
+    }
+}
