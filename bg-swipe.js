@@ -131,6 +131,33 @@ function onAfterData(data, dryRun) {
     if (capturing && dryRun) captured = data;
 }
 
+function cloneGenerateData(data) {
+    try {
+        return structuredClone(data);
+    } catch {
+        // GENERATE_AFTER_DATA 可能携带含方法（如 ToolDefinition）的对象，剥离函数做安全深拷贝
+        const seen = new WeakSet();
+        const strip = (val) => {
+            if (val === null || typeof val !== 'object') {
+                return typeof val === 'function' ? undefined : val;
+            }
+            if (seen.has(val)) return undefined;
+            seen.add(val);
+            if (Array.isArray(val)) {
+                return val.map(strip).filter((item) => item !== undefined);
+            }
+            const out = {};
+            for (const [k, v] of Object.entries(val)) {
+                if (typeof v === 'function') continue;
+                const cloned = strip(v);
+                if (cloned !== undefined) out[k] = cloned;
+            }
+            return out;
+        };
+        return strip(data);
+    }
+}
+
 async function buildGenerateData() {
     captured = null;
     capturing = true;
@@ -142,7 +169,7 @@ async function buildGenerateData() {
     const data = captured;
     captured = null;
     if (!data || data.prompt == null) throw new Error('无法组装提示词（没有选中角色或预设出错）');
-    return structuredClone(data);
+    return cloneGenerateData(data);
 }
 
 // ---------- 发送请求：独立 AbortController，非流式 ----------
