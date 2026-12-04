@@ -6,7 +6,7 @@
 // - 自动检查默认每 12 小时最多触发一次，避免频繁请求
 
 const LOG = '[ST-TT-Patch][UpdateChecker]';
-export const CURRENT_VERSION = '0.2.10';
+export const CURRENT_VERSION = '0.2.11';
 export const REPO_OWNER = 'SaigyoujiYusora';
 export const REPO_NAME = 'ST-TT-Patch';
 export const REPO_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;

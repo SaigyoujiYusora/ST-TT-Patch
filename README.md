@@ -1,4 +1,4 @@
-# magical pc的酒馆补丁 (ST-TT-Patch) `v0.2.10`
+# magical pc的酒馆补丁 (ST-TT-Patch) `v0.2.11`
 
 自用 **TauriTavern / SillyTavern** 前端补丁合集，不改上游插件文件，**全部功能独立开关**（除自动检查更新外默认均关闭），按需勾选。
 
