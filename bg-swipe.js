@@ -193,9 +193,11 @@ async function requestReply(api, generateData, signal, onProgress) {
                     const now = performance.now();
                     if (now - lastUiAt >= 500) {
                         lastUiAt = now;
-                        const toolLen = Array.isArray(chunk?.toolCalls)
-                            ? chunk.toolCalls.reduce((s, tc) => s + (tc?.function?.arguments?.length || 0), 0)
-                            : 0;
+                        const flatTools = normalizeToolCalls(chunk?.toolCalls);
+                        const toolLen = flatTools.reduce((s, tc) => {
+                            const args = tc?.function?.arguments;
+                            return s + (typeof args === 'string' ? args.length : 0);
+                        }, 0);
                         const len = (chunk?.text?.length || 0) + (chunk?.state?.reasoning?.length || 0) + toolLen;
                         onProgress(len);
                     }
@@ -228,10 +230,121 @@ async function requestReply(api, generateData, signal, onProgress) {
     return { data: await res.json() };
 }
 
-function extractTextFromToolCalls(toolCalls) {
-    if (!Array.isArray(toolCalls) || !toolCalls.length) return '';
+function normalizeOneToolCall(item) {
+    if (!item || typeof item !== 'object') return null;
+    // OpenAI 标准结构：{ id, type, function: { name, arguments } }
+    if (item.function && typeof item.function === 'object') {
+        const rawArgs = item.function.arguments;
+        const argsStr = typeof rawArgs === 'string'
+            ? rawArgs
+            : (rawArgs != null ? JSON.stringify(rawArgs) : '');
+        return {
+            id: item.id || '',
+            type: item.type || 'function',
+            function: {
+                name: String(item.function.name ?? ''),
+                arguments: argsStr,
+            },
+        };
+    }
+    // Claude tool_use：{ id, name, input }
+    if (item.name && item.input !== undefined) {
+        return {
+            id: item.id || '',
+            type: 'function',
+            function: {
+                name: String(item.name),
+                arguments: typeof item.input === 'string' ? item.input : JSON.stringify(item.input),
+            },
+        };
+    }
+    // Google functionCall：{ name, args } 或 { functionCall: { name, args } }
+    const gfc = item.functionCall && typeof item.functionCall === 'object' ? item.functionCall : item;
+    if (gfc.name && gfc.args !== undefined) {
+        return {
+            id: item.id || '',
+            type: 'function',
+            function: {
+                name: String(gfc.name),
+                arguments: typeof gfc.args === 'string' ? gfc.args : JSON.stringify(gfc.args),
+            },
+        };
+    }
+    // 兜底：{ name, arguments }
+    if (item.arguments !== undefined) {
+        return {
+            id: item.id || '',
+            type: 'function',
+            function: {
+                name: String(item.name ?? ''),
+                arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
+            },
+        };
+    }
+    return null;
+}
 
-    // 1. 若安装了 SPreset 预设输出预处理器，优先交给它按预设规则还原（兼容返回对象、就地修改或返回字符串）
+/**
+ * 将 SillyTavern/TauriTavern 流式或非流式返回的各种 toolCalls 形态统一展平为 1D OpenAI tool_calls 数组。
+ * 注意：ToolManager.parseToolCalls 产出的流式 toolCalls 是二维数组 toolCalls[choiceIndex][toolCallIndex]。
+ */
+function normalizeToolCalls(raw) {
+    if (!raw) return [];
+    const items = [];
+    const pushFrom = (node) => {
+        if (!node) return;
+        if (Array.isArray(node)) {
+            for (const el of node) pushFrom(el);
+            return;
+        }
+        if (typeof node !== 'object') return;
+        // Cohere 包装：{ tool_calls: [...] }
+        if (Array.isArray(node.tool_calls)) {
+            pushFrom(node.tool_calls);
+            return;
+        }
+        if (node.tool_calls && typeof node.tool_calls === 'object') {
+            pushFrom(node.tool_calls);
+            return;
+        }
+        const norm = normalizeOneToolCall(node);
+        if (norm) items.push(norm);
+    };
+
+    if (Array.isArray(raw)) {
+        // 优先取 choice 0（若有），否则全部展平
+        if (raw.length > 0 && Array.isArray(raw[0])) {
+            pushFrom(raw[0]);
+            if (!items.length) pushFrom(raw.slice(1));
+        } else {
+            pushFrom(raw);
+        }
+        return items;
+    }
+
+    if (typeof raw === 'object') {
+        if (Array.isArray(raw.choices)) {
+            const ch = raw.choices.find((c) => c?.index === 0) ?? raw.choices[0];
+            pushFrom(ch?.message?.tool_calls);
+        }
+        if (!items.length && Array.isArray(raw.content)) {
+            pushFrom(raw.content.filter((b) => b?.type === 'tool_use'));
+        }
+        if (!items.length && Array.isArray(raw.responseContent?.parts)) {
+            pushFrom(raw.responseContent.parts.filter((p) => p?.functionCall));
+        }
+        if (!items.length && raw.message?.tool_calls) {
+            pushFrom(raw.message.tool_calls);
+        }
+    }
+    return items;
+}
+
+function extractTextFromToolCalls(rawToolCalls) {
+    const toolCalls = normalizeToolCalls(rawToolCalls);
+    if (!toolCalls.length) return '';
+
+    // 1. 若安装了 SPreset 预设输出预处理器，优先交给它按预设规则还原（传入规范化后的 1D tool_calls 数组）
     if (typeof globalThis.preprocessSPresetNonStreamingMessage === 'function') {
         try {
             const synthetic = {
@@ -254,14 +367,14 @@ function extractTextFromToolCalls(toolCalls) {
     }
 
     // 2. 通用兜底：若同时存在辅助查询工具（如 context）与回复工具，过滤掉辅助查询工具防止 "sync" 混入正文
-    const hasNonContext = toolCalls.some((tc) => String(tc?.function?.name ?? tc?.name ?? '').toLowerCase() !== 'context');
+    const hasNonContext = toolCalls.some((tc) => String(tc?.function?.name ?? '').toLowerCase() !== 'context');
     const targets = hasNonContext
-        ? toolCalls.filter((tc) => String(tc?.function?.name ?? tc?.name ?? '').toLowerCase() !== 'context')
+        ? toolCalls.filter((tc) => String(tc?.function?.name ?? '').toLowerCase() !== 'context')
         : toolCalls;
 
     const parts = [];
     for (const tc of targets) {
-        const rawArgs = tc?.function?.arguments ?? tc?.arguments;
+        const rawArgs = tc?.function?.arguments;
         if (typeof rawArgs !== 'string' || !rawArgs.trim()) continue;
         try {
             const obj = JSON.parse(rawArgs);
@@ -307,15 +420,12 @@ function extractReply(api, result) {
         text = c.extractMessageFromData(data, api);
         reasoning = REASON.extractReasoningFromData?.(data, data?.requestContext ?? {}) ?? '';
         if (!String(text ?? '').trim()) {
-            const nonStreamTools = data?.choices?.[0]?.message?.tool_calls;
-            if (Array.isArray(nonStreamTools) && nonStreamTools.length) {
-                text = extractTextFromToolCalls(nonStreamTools);
-            }
+            text = extractTextFromToolCalls(data);
         }
     } else {
         text = result.text;
         reasoning = result.reasoning;
-        if (!String(text ?? '').trim() && Array.isArray(result.toolCalls) && result.toolCalls.length) {
+        if (!String(text ?? '').trim() && result.toolCalls) {
             text = extractTextFromToolCalls(result.toolCalls);
         }
     }
@@ -335,7 +445,16 @@ function extractReply(api, result) {
         if (pu?.trim_spaces) reasoning = reasoning.trim();
     }
     text = ST.cleanUpMessage({ getMessage: text, isImpersonate: false, isContinue: false, displayIncompleteSentences: false });
-    if (!text.trim()) throw new Error('模型返回了空内容');
+    if (!text.trim()) {
+        console.warn(LOG, 'empty reply diagnostics:', {
+            hasData: !!result.data,
+            rawTextLen: String(result.text ?? '').length,
+            reasoningLen: reasoning.length,
+            rawToolCallsLen: Array.isArray(result.toolCalls) ? result.toolCalls.length : 0,
+            normalizedToolCount: normalizeToolCalls(result.data ?? result.toolCalls).length,
+        });
+        throw new Error('模型返回了空内容');
+    }
     return { text, reasoning, reasoningType };
 }
 
